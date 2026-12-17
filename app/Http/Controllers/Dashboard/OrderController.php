@@ -22,6 +22,7 @@ use App\Services\CashFlowService;
 use App\Services\DateFilterService;
 use App\Models\DailyCut;
 use App\Models\PaymentHistory;
+use App\Models\PosTransaction;
 use App\Models\Branch;
 use App\Models\Loan;
 use App\Models\Customer;
@@ -146,20 +147,46 @@ class OrderController extends Controller
                 ];
             }
 
+            $linkedTx = PosTransaction::where('order_id', $order->id)->lockForUpdate()->first();
+            $stockAlreadyRestored = ($order->order_status === 'cancelado')
+                || ($linkedTx && $linkedTx->status === 'cancelado');
+
             // Reflejar la cancelación en la caja física únicamente por los montos recibidos en efectivo
             $revertedCash = CashFlowService::revertOrderCash($order);
 
-            // Devolver el stock de los productos reales
-            $orderDetails = OrderDetails::where('order_id', $order->id)->get();
-            foreach ($orderDetails as $detail) {
-                if ($detail->is_dynamic) {
-                    continue;
+            // Devolver el stock de los productos reales únicamente si no fue restaurado antes en una cancelación previa
+            if (!$stockAlreadyRestored) {
+                $orderDetails = OrderDetails::where('order_id', $order->id)->get();
+                foreach ($orderDetails as $detail) {
+                    if ($detail->is_dynamic || empty($detail->product_id)) {
+                        continue;
+                    }
+
+                    $qtyToRestore = max(0, (int) $detail->quantity);
+                    if ($qtyToRestore <= 0) {
+                        continue;
+                    }
+
+                    $product = Product::where('id', $detail->product_id)->lockForUpdate()->first();
+                    if ($product) {
+                        $product->stock_quantity = (int) $product->stock_quantity + $qtyToRestore;
+                        $product->save();
+                    }
                 }
 
-                $product = Product::where('id', $detail->product_id)->lockForUpdate()->first();
-                if ($product) {
-                    $product->stock_quantity += $detail->quantity;
-                    $product->save();
+                // Si la transacción POS mixta sigue activa tras borrar la orden, marcar los productos como ya devueltos
+                if ($linkedTx && is_array($linkedTx->items_payload)) {
+                    $payload = $linkedTx->items_payload;
+                    $dirty = false;
+                    foreach ($payload as $idx => $item) {
+                        if (($item['section'] ?? '') === 'producto_inventario' && empty($item['stock_restored'])) {
+                            $payload[$idx]['stock_restored'] = true;
+                            $dirty = true;
+                        }
+                    }
+                    if ($dirty) {
+                        $linkedTx->forceFill(['items_payload' => $payload])->save();
+                    }
                 }
             }
 
@@ -551,20 +578,17 @@ class OrderController extends Controller
      */
     public function updateStatus(Request $request)
     {
-        $order_id = $request->id;
+        $order_id = (int) $request->id;
 
-        // Reduce the stock (solo para productos reales del inventario)
-        $products = OrderDetails::where('order_id', $order_id)->get();
-
-        foreach ($products as $product) {
-            if ($product->is_dynamic) {
-                continue;
+        DB::transaction(function () use ($order_id) {
+            $order = Order::where('id', $order_id)->lockForUpdate()->firstOrFail();
+            if ($order->order_status === 'cancelado') {
+                return;
             }
-            Product::where('id', $product->product_id)
-                    ->update(['stock_quantity' => DB::raw('stock_quantity-'.$product->quantity)]);
-        }
-
-        Order::findOrFail($order_id)->update(['order_status' => 'complete']);
+            if ($order->order_status !== 'complete') {
+                $order->update(['order_status' => 'complete']);
+            }
+        });
 
         return Redirect::route('order.pendingOrders')->with('success', 'El pedido se ha completado.');
     }

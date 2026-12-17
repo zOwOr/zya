@@ -7,6 +7,9 @@ use App\Models\CashFlow;
 use App\Models\Category;
 use App\Models\Customer;
 use App\Models\DailyCut;
+use App\Models\Gift;
+use App\Models\GiftMovement;
+use App\Models\GiftStock;
 use App\Models\Order;
 use App\Models\PaymentHistory;
 use App\Models\PosTransaction;
@@ -120,6 +123,7 @@ class SaleCancellationCashImpactTest extends TestCase
         $checkoutResp->assertStatus(200)->assertJson(['success' => true]);
 
         $tx = PosTransaction::findOrFail($checkoutResp->json('transaction_id'));
+        $this->assertSame(4, (int) $product->fresh()->stock_quantity);
 
         $this->get(route('cash.index', ['branch_id' => $this->branch->id]))
             ->assertStatus(200)
@@ -139,6 +143,7 @@ class SaleCancellationCashImpactTest extends TestCase
         $tx->refresh();
         $this->assertEquals('cancelado', $tx->status);
         $this->assertEquals('cancelado', $tx->order->order_status);
+        $this->assertSame(5, (int) $product->fresh()->stock_quantity);
 
         $reversals = CashFlow::where('pos_transaction_id', $tx->id)
             ->where('type', 'expense')
@@ -183,9 +188,10 @@ class SaleCancellationCashImpactTest extends TestCase
             'difference_amount' => 0.00,
         ]);
 
-        // Reintentar cancelación no duplica egresos en caja
+        // Reintentar cancelación no duplica egresos en caja ni restaura stock doble
         $this->post(route('dashboard.transactions.cancel', $tx->id))->assertRedirect();
         $this->assertEquals(1, CashFlow::where('pos_transaction_id', $tx->id)->where('type', 'expense')->count());
+        $this->assertSame(5, (int) $product->fresh()->stock_quantity);
     }
 
     public function test_cancelling_tarjeta_and_transferencia_pos_sales_does_not_affect_physical_cash(): void
@@ -405,7 +411,9 @@ class SaleCancellationCashImpactTest extends TestCase
         $posTx = PosTransaction::findOrFail($posResp->json('transaction_id'));
 
         $this->post(route('dashboard.transactions.cancel', $posTx->id))->assertRedirect();
+        $this->assertSame(5, (int) $posProduct->fresh()->stock_quantity);
         $this->delete(route('order.delete', $posTx->order_id))->assertRedirect();
+        $this->assertSame(5, (int) $posProduct->fresh()->stock_quantity);
 
         // Total acumulado en la sucursal de prueba: $300 (orden legacy) + $400 (POS) = $700, nunca $1,100
         $this->assertEquals(
@@ -437,8 +445,10 @@ class SaleCancellationCashImpactTest extends TestCase
 
         $this->delete(route('order.delete', $posTx2->order_id))->assertRedirect();
         $this->assertEquals('cancelado', $posTx2->fresh()->status);
+        $this->assertSame(3, (int) $posProduct2->fresh()->stock_quantity);
 
         $this->post(route('dashboard.transactions.cancel', $posTx2->id))->assertRedirect();
+        $this->assertSame(3, (int) $posProduct2->fresh()->stock_quantity);
         $this->assertEquals(1, CashFlow::where('pos_transaction_id', $posTx2->id)->where('type', 'expense')->count());
         $this->get(route('cash.index', ['branch_id' => $this->branch->id]))
             ->assertViewHas('cashBalance', 0.0);
@@ -811,5 +821,112 @@ class SaleCancellationCashImpactTest extends TestCase
             ->assertRedirect()
             ->assertSessionHas('success');
         $this->assertNull(Order::find($openOrder->id));
+    }
+
+    public function test_cancelling_pos_sale_restores_product_and_gift_branch_stock_and_update_status_avoids_double_deduction(): void
+    {
+        $this->actingAs($this->superAdmin);
+
+        $product = $this->createProduct('Audífono Cancel Stock', 300.00, 8);
+        $gift = Gift::create([
+            'code' => 'GFT-TST-' . strtoupper(uniqid()),
+            'name' => 'Funda Regalo Test ' . uniqid(),
+            'normalized_name' => 'funda regalo test ' . uniqid(),
+            'stock_quantity' => 0,
+            'min_stock' => 1,
+            'unit_cost' => 25,
+            'status' => 'activo',
+        ]);
+        $giftStock = GiftStock::create([
+            'gift_id' => $gift->id,
+            'branch_id' => $this->branch->id,
+            'stock_quantity' => 6,
+            'min_stock' => 1,
+        ]);
+
+        // 1. Venta POS mixta de Producto (2 pzas) + Gift (2 pzas)
+        $checkoutResp = $this->postJson(route('central-pos.checkout'), [
+            'branch_id' => $this->branch->id,
+            'customer_id' => $this->customer->id,
+            'customer_name' => $this->customer->tit_name,
+            'payment_method' => 'efectivo',
+            'cash_amount' => 600.00,
+            'cash_received' => 600.00,
+            'items' => [
+                [
+                    'section' => 'producto_inventario',
+                    'product_id' => $product->id,
+                    'title' => $product->product_name,
+                    'amount' => 300.00,
+                    'quantity' => 2,
+                ],
+                [
+                    'section' => 'gift',
+                    'gift_id' => $gift->id,
+                    'title' => $gift->name,
+                    'amount' => 0.00,
+                    'quantity' => 2,
+                ],
+            ],
+        ]);
+        $checkoutResp->assertStatus(200)->assertJson(['success' => true]);
+
+        $this->assertSame(6, (int) $product->fresh()->stock_quantity);
+        $this->assertSame(4, (int) $giftStock->fresh()->stock_quantity);
+
+        $tx = PosTransaction::findOrFail($checkoutResp->json('transaction_id'));
+
+        // Cancelar desde Dashboard -> regresa ambos inventarios
+        $this->post(route('dashboard.transactions.cancel', $tx->id))
+            ->assertRedirect()
+            ->assertSessionHas('success');
+
+        $this->assertSame(8, (int) $product->fresh()->stock_quantity);
+        $this->assertSame(6, (int) $giftStock->fresh()->stock_quantity);
+        $this->assertTrue(GiftMovement::where('gift_id', $gift->id)
+            ->where('branch_id', $this->branch->id)
+            ->where('reference_module', 'central_pos_cancel')
+            ->where('reference_code', $tx->transaction_code)
+            ->exists());
+
+        // Reintento es idempotente
+        $this->post(route('dashboard.transactions.cancel', $tx->id))->assertRedirect();
+        $this->assertSame(8, (int) $product->fresh()->stock_quantity);
+        $this->assertSame(6, (int) $giftStock->fresh()->stock_quantity);
+
+        // 2. Orden legada: storeOrder descuenta 1 (8->7) y updateStatus NO vuelve a descontar
+        Cart::instance('default')->destroy();
+        Cart::instance('default')->add($product->id, $product->product_name, 1, 300.00);
+        $this->post(route('pos.storeOrder'), [
+            'customer_id' => $this->customer->id,
+            'payment_status' => 'HandCash',
+            'pay' => 300.00,
+            'branch_id' => $this->branch->id,
+        ])->assertRedirect();
+
+        $legacyOrder = Order::latest('id')->firstOrFail();
+        $this->assertSame(7, (int) $product->fresh()->stock_quantity);
+
+        $this->put(route('order.updateStatus'), ['id' => $legacyOrder->id])->assertRedirect();
+        $this->assertSame('complete', $legacyOrder->fresh()->order_status);
+        $this->assertSame(7, (int) $product->fresh()->stock_quantity);
+
+        Cart::instance('default')->destroy();
+    }
+
+    public function test_global_layout_locks_numeric_inputs_against_spinners_wheel_arrows_and_non_numeric_input(): void
+    {
+        $this->actingAs($this->superAdmin);
+
+        $posHtml = $this->get(route('central-pos.index'))
+            ->assertOk()
+            ->getContent();
+
+        $this->assertStringContainsString('-webkit-inner-spin-button', $posHtml);
+        $this->assertStringContainsString('appearance: textfield', $posHtml);
+        $this->assertStringContainsString("document.addEventListener('wheel'", $posHtml);
+        $this->assertStringContainsString("e.key === 'ArrowUp' || e.key === 'ArrowDown'", $posHtml);
+        $this->assertStringContainsString('sanitizeNumericText', $posHtml);
+        $this->assertStringContainsString("document.addEventListener('paste'", $posHtml);
     }
 }
