@@ -11,11 +11,13 @@ use App\Models\FinSale;
 use App\Models\FinSaleNote;
 use App\Models\FinSalePayment;
 use App\Models\Order;
+use App\Models\OrderDetails;
 use App\Models\PosTransaction;
 use App\Models\Product;
 use App\Services\CashFlowService;
 use App\Services\DateFilterService;
 use App\Services\FinancieraFilterService;
+use App\Services\GiftInventoryService;
 use Barryvdh\DomPDF\Facade\Pdf;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
@@ -531,10 +533,80 @@ class DashboardController extends Controller
                 'notes' => trim(($lockedTx->notes ? $lockedTx->notes . ' | ' : '') . 'Cancelado por ' . auth()->user()->name . ' el ' . now()->format('d/m/Y H:i')),
             ]);
 
+            $restoredUnits = 0;
+
             if ($lockedTx->order_id) {
-                Order::where('id', $lockedTx->order_id)
-                    ->where('order_status', '!=', 'cancelado')
-                    ->update(['order_status' => 'cancelado']);
+                $linkedOrder = Order::where('id', $lockedTx->order_id)->lockForUpdate()->first();
+                if ($linkedOrder && $linkedOrder->order_status !== 'cancelado') {
+                    $orderDetails = OrderDetails::where('order_id', $linkedOrder->id)->get();
+                    foreach ($orderDetails as $detail) {
+                        if ($detail->is_dynamic || empty($detail->product_id)) {
+                            continue;
+                        }
+                        $qtyToRestore = max(0, (int) $detail->quantity);
+                        if ($qtyToRestore <= 0) {
+                            continue;
+                        }
+                        $product = Product::where('id', $detail->product_id)->lockForUpdate()->first();
+                        if ($product) {
+                            $product->stock_quantity = (int) $product->stock_quantity + $qtyToRestore;
+                            $product->save();
+                            $restoredUnits += $qtyToRestore;
+                        }
+                    }
+
+                    $linkedOrder->update(['order_status' => 'cancelado']);
+                }
+            }
+
+            // Respaldo para ventas sin orden vinculada o regalos entregados desde POS Central
+            $payload = is_array($lockedTx->items_payload) ? $lockedTx->items_payload : [];
+            $payloadDirty = false;
+            $giftQtys = [];
+
+            foreach ($payload as $idx => $item) {
+                $section = $item['section'] ?? '';
+
+                if (!$lockedTx->order_id && $section === 'producto_inventario' && empty($item['stock_restored'])) {
+                    $productId = (int) ($item['product_id'] ?? 0);
+                    $qtyToRestore = max(0, (int) ($item['quantity'] ?? 1));
+                    if ($productId > 0 && $qtyToRestore > 0) {
+                        $product = Product::where('id', $productId)->lockForUpdate()->first();
+                        if ($product) {
+                            $product->stock_quantity = (int) $product->stock_quantity + $qtyToRestore;
+                            $product->save();
+                            $restoredUnits += $qtyToRestore;
+                        }
+                        $payload[$idx]['stock_restored'] = true;
+                        $payloadDirty = true;
+                    }
+                } elseif ($section === 'gift' && empty($item['stock_restored'])) {
+                    $giftId = (int) ($item['gift_id'] ?? 0);
+                    $qtyToRestore = max(0, (int) ($item['quantity'] ?? 1));
+                    if ($giftId > 0 && $qtyToRestore > 0) {
+                        $giftQtys[$giftId] = ($giftQtys[$giftId] ?? 0) + $qtyToRestore;
+                        $payload[$idx]['stock_restored'] = true;
+                        $payloadDirty = true;
+                    }
+                }
+            }
+
+            foreach ($giftQtys as $giftId => $qtyToRestore) {
+                $giftMovement = GiftInventoryService::revertBranchDelivery(
+                    (int) $giftId,
+                    $txBranchId,
+                    (int) $qtyToRestore,
+                    (string) ($lockedTx->transaction_code ?: ('POS-' . $lockedTx->id)),
+                    $lockedTx->customer_name,
+                    auth()->id()
+                );
+                if ($giftMovement) {
+                    $restoredUnits += (int) $qtyToRestore;
+                }
+            }
+
+            if ($payloadDirty) {
+                $lockedTx->forceFill(['items_payload' => $payload])->save();
             }
 
             $linkedFinPayments = FinSalePayment::where('pos_transaction_id', $lockedTx->id)
@@ -569,6 +641,7 @@ class DashboardController extends Controller
                 'blocked_by_corte_z' => false,
                 'tx' => $lockedTx,
                 'cash_reversal' => $cashReversal,
+                'restored_units' => $restoredUnits,
             ];
         });
 
@@ -586,10 +659,13 @@ class DashboardController extends Controller
 
         $tx = $result['tx'];
         $cashReversal = $result['cash_reversal'];
+        $restoredUnits = (int) ($result['restored_units'] ?? 0);
+        $stockNote = $restoredUnits > 0 ? " Se regresaron {$restoredUnits} pieza(s) al inventario." : '';
 
-        $message = $cashReversal
+        $message = ($cashReversal
             ? "Movimiento {$tx->folio} cancelado. Se registró devolución en efectivo de $" . number_format((float) $cashReversal->amount, 2) . ' en caja física.'
-            : "Movimiento {$tx->folio} marcado como cancelado (sin impacto en caja física porque no incluyó pago en efectivo).";
+            : "Movimiento {$tx->folio} marcado como cancelado (sin impacto en caja física porque no incluyó pago en efectivo).")
+            . $stockNote;
 
         return back()->with('success', $message);
     }

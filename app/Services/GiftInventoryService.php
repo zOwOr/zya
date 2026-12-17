@@ -427,6 +427,76 @@ class GiftInventoryService
     }
 
     /**
+     * Revierte una entrega de regalo a sucursal cuando se cancela su movimiento POS (idempotente por reference_code).
+     */
+    public static function revertBranchDelivery(
+        int $giftId,
+        int $branchId,
+        int $quantity,
+        string $referenceCode,
+        ?string $customerName = null,
+        ?int $userId = null
+    ): ?GiftMovement {
+        if ($giftId <= 0 || $branchId <= 0 || $quantity < 1) {
+            return null;
+        }
+
+        return DB::transaction(function () use ($giftId, $branchId, $quantity, $referenceCode, $customerName, $userId) {
+            $alreadyReverted = GiftMovement::where('gift_id', $giftId)
+                ->where('branch_id', $branchId)
+                ->where('reference_module', 'central_pos_cancel')
+                ->where('reference_code', $referenceCode)
+                ->lockForUpdate()
+                ->exists();
+
+            if ($alreadyReverted) {
+                return null;
+            }
+
+            /** @var Gift|null $gift */
+            $gift = Gift::where('id', $giftId)->lockForUpdate()->first();
+            if (!$gift) {
+                return null;
+            }
+
+            $branchStock = GiftStock::where('gift_id', $gift->id)
+                ->where('branch_id', $branchId)
+                ->lockForUpdate()
+                ->first();
+
+            if (!$branchStock) {
+                $branchStock = GiftStock::create([
+                    'gift_id' => $gift->id,
+                    'branch_id' => $branchId,
+                    'stock_quantity' => 0,
+                    'min_stock' => max(0, (int) $gift->min_stock),
+                ]);
+            }
+
+            $prevStock = (int) $branchStock->stock_quantity;
+            $newStock = $prevStock + $quantity;
+            $branchStock->stock_quantity = $newStock;
+            $branchStock->save();
+
+            return GiftMovement::create([
+                'gift_id' => $gift->id,
+                'branch_id' => $branchId,
+                'user_id' => $userId,
+                'movement_type' => 'ajuste',
+                'quantity' => $quantity,
+                'previous_stock' => $prevStock,
+                'new_stock' => $newStock,
+                'supplier_name' => $gift->supplier_display_name,
+                'customer_name' => $customerName ?: 'Cliente General',
+                'reference_module' => 'central_pos_cancel',
+                'reference_code' => $referenceCode,
+                'notes' => "Devolución al stock de sucursal por cancelación de venta {$referenceCode}",
+                'movement_date' => now(),
+            ]);
+        });
+    }
+
+    /**
      * Consolida registros históricos duplicados de `gifts` por nombre normalizado sin perder stock por sucursal
      * ni historial de movimientos/traspasos. Es idempotente y segura ante ejecuciones repetidas.
      *

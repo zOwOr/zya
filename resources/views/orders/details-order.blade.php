@@ -177,12 +177,12 @@
                                     <div class="row align-items-center ">
                                         <div class="form-group col-md-6">
                                             <label>Cantidad Pagada</label>
-                                            <input type="number" class="form-control" name="pay"
+                                            <input type="number" step="0.01" min="0" class="form-control" name="pay"
                                                 value="{{ $order->pay }}">
                                         </div>
                                         <div class="form-group col-md-6">
                                             <label>Cantidad Debida</label>
-                                            <input type="number" class="form-control" name="due"
+                                            <input type="number" step="0.01" min="0" class="form-control" name="due"
                                                 value="{{ $order->due }}">
                                         </div>
                                     </div>

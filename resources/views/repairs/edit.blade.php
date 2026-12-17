@@ -128,7 +128,7 @@
             <div class="row g-3 mb-3">
                 <div class="col-md-4">
                     <label class="form-label">Precio</label>
-                    <input type="number" name="precio" class="form-control" value="{{ $repair->precio }}">
+                    <input type="number" step="0.01" min="0" name="precio" class="form-control" value="{{ $repair->precio }}">
                 </div>
                 <div class="col-md-4">
                     <label class="form-label">Fecha de Ingreso</label>

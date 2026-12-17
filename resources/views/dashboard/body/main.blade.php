@@ -211,6 +211,17 @@
     text-decoration: underline !important;
   }
 
+  /* Bloquear flechas visuales en todos los campos numéricos */
+  input[type="number"]::-webkit-outer-spin-button,
+  input[type="number"]::-webkit-inner-spin-button {
+    -webkit-appearance: none !important;
+    margin: 0 !important;
+  }
+  input[type="number"] {
+    -moz-appearance: textfield !important;
+    appearance: textfield !important;
+  }
+
   .iq-sidebar {
     height: 100vh;
     overflow: hidden !important;
@@ -1354,6 +1365,81 @@
                 if (fullBtn) fullBtn.href = baseUrl + '?preview=1&paper=' + mode;
             }
         };
+
+        // Bloqueo global de scroll/flechas y validación estricta numérica en todos los <input type="number">
+        (function () {
+            function isNumberInput(el) {
+                return Boolean(el && el.tagName === 'INPUT' && String(el.type).toLowerCase() === 'number');
+            }
+
+            function allowsDecimal(el) {
+                var step = String(el.getAttribute('step') || '').trim().toLowerCase();
+                return step === 'any' || step.indexOf('.') !== -1;
+            }
+
+            function sanitizeNumericText(raw, decimalAllowed) {
+                var cleaned = String(raw || '').replace(decimalAllowed ? /[^0-9.]/g : /[^0-9]/g, '');
+                if (!decimalAllowed) return cleaned;
+                var firstDot = cleaned.indexOf('.');
+                if (firstDot === -1) return cleaned;
+                return cleaned.slice(0, firstDot + 1) + cleaned.slice(firstDot + 1).replace(/\./g, '');
+            }
+
+            document.addEventListener('focusin', function (e) {
+                if (isNumberInput(e.target) && !e.target.hasAttribute('inputmode')) {
+                    e.target.setAttribute('inputmode', allowsDecimal(e.target) ? 'decimal' : 'numeric');
+                }
+            }, true);
+
+            // Evita que la rueda del mouse modifique cantidades al desplazarse sobre la pantalla
+            document.addEventListener('wheel', function (e) {
+                var active = document.activeElement;
+                if (isNumberInput(active)) {
+                    active.blur();
+                }
+                if (isNumberInput(e.target)) {
+                    e.target.blur();
+                }
+            }, { passive: true, capture: true });
+
+            document.addEventListener('keydown', function (e) {
+                var el = e.target;
+                if (!isNumberInput(el) || el.readOnly || el.disabled) return;
+
+                if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    return;
+                }
+
+                if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+                var allowedNav = ['Backspace', 'Delete', 'Tab', 'Enter', 'Escape', 'Home', 'End', 'ArrowLeft', 'ArrowRight'];
+                if (allowedNav.indexOf(e.key) !== -1) return;
+
+                if (e.key && e.key.length === 1) {
+                    if (/^[0-9]$/.test(e.key)) return;
+                    if (e.key === '.' && allowsDecimal(el)) {
+                        var hasSelection = Boolean(window.getSelection && window.getSelection().toString().length > 0);
+                        if (String(el.value || '').indexOf('.') === -1 || hasSelection) {
+                            return;
+                        }
+                    }
+                    e.preventDefault();
+                }
+            }, true);
+
+            document.addEventListener('paste', function (e) {
+                var el = e.target;
+                if (!isNumberInput(el) || el.readOnly || el.disabled) return;
+                var clip = e.clipboardData || window.clipboardData;
+                if (!clip) return;
+                var sanitized = sanitizeNumericText(clip.getData('text'), allowsDecimal(el));
+                e.preventDefault();
+                el.value = sanitized;
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+            }, true);
+        })();
     </script>
 
     <!-- Modal Global de Vista Previa de Tickets (WhatsApp / Impresión XP o Epson) -->
